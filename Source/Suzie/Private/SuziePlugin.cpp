@@ -593,6 +593,13 @@ UClass* FSuziePluginModule::FindOrCreateClass(FDynamicClassGenerationContext& Co
     // Stash the properties that need to be constructed on the class data so polymorphic constructor can access them easily
     FDynamicClassConstructionData& ClassConstructionData = DynamicClassConstructionData.FindOrAdd(NewClass);
     ClassConstructionData.PropertiesToConstruct = PropertiesWithConstructor;
+    for (TFieldIterator<FStructProperty> PropertyIterator(NewClass, EFieldIteratorFlags::ExcludeSuper); PropertyIterator; ++PropertyIterator)
+    {
+        if (PropertyIterator->HasAnyPropertyFlags(CPF_Transient | CPF_DuplicateTransient | CPF_NonPIEDuplicateTransient) && PropertyIterator->ContainsInstancedObjectProperty())
+        {
+            ClassConstructionData.TransientInstancedStructProperties.Add(*PropertyIterator);
+        }
+    }
 
     const FString ClassDefaultObjectPath = ClassDefinition->GetStringField(TEXT("class_default_object"));
     
@@ -1542,6 +1549,28 @@ struct FObjectInitializerAccessStub
     bool bCopyTransientsFromClassDefaults;
 };
 
+// Copies the plain values inside of the struct, but no object references (or containers, which might contain some) because those can point to subobjects of the source
+static void CopyStructValuesWithoutObjects(const FStructProperty* StructProperty, void* DestStruct, const void* SourceStruct)
+{
+    for (int32 ArrayIndex = 0; ArrayIndex < StructProperty->ArrayDim; ArrayIndex++)
+    {
+        uint8* Dest = static_cast<uint8*>(DestStruct) + ArrayIndex * StructProperty->ElementSize;
+        const uint8* Source = static_cast<const uint8*>(SourceStruct) + ArrayIndex * StructProperty->ElementSize;
+        for (TFieldIterator<FProperty> PropertyIterator(StructProperty->Struct); PropertyIterator; ++PropertyIterator)
+        {
+            const FProperty* Property = *PropertyIterator;
+            if (const FStructProperty* InnerStructProperty = CastField<FStructProperty>(Property))
+            {
+                CopyStructValuesWithoutObjects(InnerStructProperty, Property->ContainerPtrToValuePtr<void>(Dest), Property->ContainerPtrToValuePtr<void>(Source));
+            }
+            else if (Property->IsA<FNumericProperty>() || Property->IsA<FBoolProperty>() || Property->IsA<FEnumProperty>() || Property->IsA<FNameProperty>() || Property->IsA<FStrProperty>())
+            {
+                Property->CopyCompleteValue_InContainer(Dest, Source);
+            }
+        }
+    }
+}
+
 void FSuziePluginModule::PolymorphicClassConstructorInvocationHelper(const FObjectInitializer& ObjectInitializer)
 {
     const UClass* NativeParentClass = GetNativeParentClassForDynamicClass(ObjectInitializer.GetClass());
@@ -1639,6 +1668,21 @@ void FSuziePluginModule::PolymorphicClassConstructorInvocationHelper(const FObje
     for (int32 i = DynamicClassHierarchyTree.Num() - 1; i >= 0; i--)
     {
         ExecutePolymorphicClassConstructorFrameForDynamicClass(ObjectInitializer, DynamicClassHierarchyTree[i]);
+    }
+
+    // The native constructor would set the values of transient structs with object references, and the engine relies on that by not copying them from the archetype
+    UObject* ConstructedObject = ObjectInitializer.GetObj();
+    // This has to use the class default object: the initialization archetype is a duplicate of it, and duplication skips transient properties
+    const UObject* NativeDefaults = TopLevelDynamicClass->ClassDefaultObject;
+    if (NativeDefaults && NativeDefaults != ConstructedObject)
+    {
+        for (const UClass* DynamicClass : DynamicClassHierarchyTree)
+        {
+            for (const FProperty* Property : DynamicClassConstructionData.FindChecked(DynamicClass).TransientInstancedStructProperties)
+            {
+                CopyStructValuesWithoutObjects(CastFieldChecked<FStructProperty>(Property), Property->ContainerPtrToValuePtr<void>(ConstructedObject), Property->ContainerPtrToValuePtr<void>(NativeDefaults));
+            }
+        }
     }
 }
 

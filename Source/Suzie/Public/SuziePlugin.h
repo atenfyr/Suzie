@@ -41,6 +41,8 @@ struct FDynamicClassConstructionData
 {
     // List of properties (not including super class properties) that must be constructed with InitializeValue call
     TArray<const FProperty*> PropertiesToConstruct;
+    // List of transient struct properties (not including super class properties) that contain object references. FObjectInitializer does not copy these from the archetype
+    TArray<const FProperty*> TransientInstancedStructProperties;
     // Names of default subobjects that our native parent class defines but that we do not want to be created
     TArray<FName> SuppressedDefaultSubobjects;
     // Note that this will also contain all subobjects defined in parent classes
