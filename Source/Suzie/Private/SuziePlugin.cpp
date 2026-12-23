@@ -24,6 +24,7 @@
 #include "Widgets/Docking/SDockTab.h"
 #include "UObject/UObjectAllocator.h"
 #include "Misc/ScopedSlowTask.h"
+#include "Misc/FeedbackContext.h"
 #include "Engine/NetConnection.h"
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 3
 #include "UObject/PropertyOptional.h"
@@ -33,11 +34,59 @@ DEFINE_LOG_CATEGORY(LogSuzie);
 
 #define LOCTEXT_NAMESPACE "FSuziePluginModule"
 
+namespace
+{
+    // Gives access to the protected functions that append to the message history of the feedback context
+    struct FFeedbackContextAccess : public FFeedbackContext
+    {
+        static void AppendError(FFeedbackContext& Context, const FString& Message) { (Context.*(&FFeedbackContextAccess::AddError))(Message); }
+        static void AppendWarning(FFeedbackContext& Context, const FString& Message) { (Context.*(&FFeedbackContextAccess::AddWarning))(Message); }
+    };
+
+    // The engine resolves the classes named in DefaultEngine.ini (world settings, game user settings, asset manager) before any plugin
+    // can create them, and logs an error for each one it did not find. Take those errors out of the history once the class exists,
+    // so that they do not fail the commandlet. All other errors are kept, including ones for classes that are still missing
+    void ForgiveEarlyClassLoadErrors()
+    {
+        TArray<FString> Errors;
+        TArray<FString> Warnings;
+        GWarn->GetErrors(Errors);
+        GWarn->GetWarnings(Warnings);
+
+        const int32 NumForgiven = Errors.RemoveAll([](const FString& Error)
+        {
+            const bool bFailedToLoad = Error.Contains(TEXT("Failed to load '/Script/")) && Error.Contains(TEXT("falling back to '"));
+            const bool bInvalidConfigClass = Error.Contains(TEXT("Engine config value ")) && Error.Contains(TEXT("is not a valid class name"));
+            FString ClassPath;
+            if ((!bFailedToLoad && !bInvalidConfigClass) || !Error.Split(TEXT("'"), nullptr, &ClassPath) || !ClassPath.Split(TEXT("'"), &ClassPath, nullptr))
+            {
+                return false;
+            }
+            return ClassPath.StartsWith(TEXT("/Script/")) && FindObject<UClass>(nullptr, *ClassPath) != nullptr;
+        });
+        if (NumForgiven == 0)
+        {
+            return;
+        }
+
+        GWarn->ClearWarningsAndErrors();
+        for (const FString& Error : Errors) FFeedbackContextAccess::AppendError(*GWarn, Error);
+        for (const FString& Warning : Warnings) FFeedbackContextAccess::AppendWarning(*GWarn, Warning);
+        UE_LOG(LogSuzie, Display, TEXT("Not counting %d early class load error(s), the classes exist now"), NumForgiven);
+    }
+}
+
 void FSuziePluginModule::StartupModule()
 {
     UE_LOG(LogSuzie, Display, TEXT("Suzie plugin starting"));
 
     ProcessAllJsonClassDefinitions();
+
+    // Commandlets fail if anything has logged an error, even if they completed their work. Only the class errors below are safe to drop
+    if (IsRunningCommandlet())
+    {
+        ForgiveEarlyClassLoadErrors();
+    }
 }
 
 void FSuziePluginModule::ShutdownModule()
@@ -1149,7 +1198,9 @@ FProperty* FSuziePluginModule::BuildProperty(FDynamicClassGenerationContext& Con
     }
     else if (FMulticastDelegateProperty* MulticastDelegateProperty = CastField<FMulticastDelegateProperty>(NewProperty))
     {
-        UFunction* SignatureFunction = FindOrCreateFunction(Context, PropertyJson->GetStringField(TEXT("signature_function")));
+        // The signature can be null in the dump, for example for delegates used as map values
+        UFunction* SignatureFunction = PropertyJson->HasTypedField<EJson::String>(TEXT("signature_function"))
+            ? FindOrCreateFunction(Context, PropertyJson->GetStringField(TEXT("signature_function"))) : nullptr;
         // Fall back to FOnTimelineEvent delegate signature in the engine if real delegate signature could not be found
         MulticastDelegateProperty->SignatureFunction = SignatureFunction ? SignatureFunction : FindObject<UFunction>(nullptr, TEXT("/Script/Engine.OnTimelineEvent__DelegateSignature"));
     }
