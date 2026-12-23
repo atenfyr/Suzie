@@ -20,6 +20,7 @@
 #include "Engine/EngineTypes.h"
 #include "PropertyEditorModule.h"
 #include "SuzieDecompressionHelper.h"
+#include "SuzieNativeStructOps.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "UObject/UObjectAllocator.h"
 #include "Misc/ScopedSlowTask.h"
@@ -632,7 +633,8 @@ UScriptStruct* FSuziePluginModule::FindOrCreateScriptStruct(FDynamicClassGenerat
     // For native structs without reflected properties, use the properties_size from jmap
     // This is important for structs like GameplayAbilityTargetDataHandle that have no reflected properties but a specific size
     const int32 JsonPropertiesSize = StructDefinition->GetIntegerField(TEXT("properties_size"));
-    const int32 JsonMinAlignment = StructDefinition->GetIntegerField(TEXT("min_alignment"));
+    // Only the low 16 bits are the actual alignment, upper bits can contain garbage in the dump (e.g. 65544 = 0x10008)
+    const int32 JsonMinAlignment = StructDefinition->GetIntegerField(TEXT("min_alignment")) & 0xFFFF;
     
     if (NewStruct->GetPropertiesSize() == 0)
     {
@@ -641,6 +643,12 @@ UScriptStruct* FSuziePluginModule::FindOrCreateScriptStruct(FDynamicClassGenerat
         const int32 TargetAlignment = FMath::Max(1, JsonMinAlignment);
         NewStruct->MinAlignment = TargetAlignment;
         NewStruct->SetPropertiesSize(TargetSize);
+    }
+
+    // Structs with a custom native serializer are stored as raw data in cooked assets, so tagged property serialization cannot be used for them
+    if (StructFlagNames.Contains(TEXT("STRUCT_SerializeNative")) && !FSuzieNativeStructOps::TryAttachNativeSerializer(NewStruct))
+    {
+        UE_LOG(LogSuzie, Warning, TEXT("Struct %s has a native serializer with an unknown layout. Cooked assets containing it might fail to load"), *StructPath);
     }
     
     UE_LOG(LogSuzie, Verbose, TEXT("Created struct: %s"), *ObjectName);
@@ -1507,10 +1515,15 @@ void FSuziePluginModule::PolymorphicClassConstructorInvocationHelper(const FObje
         // If no explicit archetype has been provided for this object construction, or archetype is a CDO of the current class, set it to the default object archetype instead
         // This will ensure that correct property values are copied from the CDO for all object properties and subobjects are created using correct templates and not their CDO values
         // This has to be done before we call the parent constructor and create any default subobjects
-        if ((ObjectInitializer.GetArchetype() == nullptr || ObjectInitializer.GetArchetype() == ObjectInitializer.GetClass()->ClassDefaultObject) && TopLevelClassConstructionData->DefaultObjectArchetype)
+        // Blueprint classes derived from the dynamic class must use their own CDO: archetype of the dynamic class is an instance of the parent class,
+        // so it neither has the properties defined in the blueprint nor the values that blueprint has overriden
+        UClass* ConstructedClass = ObjectInitializer.GetClass();
+        UObject* DefaultObjectArchetype = ConstructedClass == TopLevelDynamicClass ? TopLevelClassConstructionData->DefaultObjectArchetype : ConstructedClass->ClassDefaultObject;
+        if ((ObjectInitializer.GetArchetype() == nullptr || ObjectInitializer.GetArchetype() == ConstructedClass->ClassDefaultObject) &&
+            DefaultObjectArchetype && DefaultObjectArchetype != ObjectInitializer.GetObj())
         {
             FObjectInitializerAccessStub* ObjectInitializerAccess = reinterpret_cast<FObjectInitializerAccessStub*>(&ObjectInitializer.Get());
-            ObjectInitializerAccess->ObjectArchetype = TopLevelClassConstructionData->DefaultObjectArchetype;
+            ObjectInitializerAccess->ObjectArchetype = DefaultObjectArchetype;
             ObjectInitializerAccess->bCopyTransientsFromClassDefaults = true; // we want to copy the transient property values from archetype as well
         }
 
