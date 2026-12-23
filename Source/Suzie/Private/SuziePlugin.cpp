@@ -812,12 +812,24 @@ UFunction* FSuziePluginModule::FindOrCreateFunction(FDynamicClassGenerationConte
     const bool bIsDelegateSignature = (FunctionFlags & (FUNC_Delegate | FUNC_MulticastDelegate)) != 0;
     if (bIsDelegateSignature)
     {
-        // Use the internal constructor that native code uses - this allows UPackage as outer for delegate signatures
-        NewFunction = new (EC_InternalUseOnlyConstructor, FunctionOuterObject, FunctionClass, *ObjectName, RF_Public | RF_MarkAsRootSet) UDelegateFunction(
-            FObjectInitializer(),
-            nullptr, // Super
-            FunctionFlags
-        );
+        if (FunctionClass == USparseDelegateFunction::StaticClass())
+        {
+            // Use the internal constructor that native code uses - this allows UPackage as outer for delegate signatures
+            NewFunction = new (EC_InternalUseOnlyConstructor, FunctionOuterObject, *ObjectName, RF_Public | RF_MarkAsRootSet) USparseDelegateFunction(
+                FObjectInitializer(),
+                nullptr, // Super
+                FunctionFlags
+            );
+        }
+        else
+        {
+            // Use the internal constructor that native code uses - this allows UPackage as outer for delegate signatures
+            NewFunction = new (EC_InternalUseOnlyConstructor, FunctionOuterObject, *ObjectName, RF_Public | RF_MarkAsRootSet) UDelegateFunction(
+                FObjectInitializer(),
+                nullptr, // Super
+                FunctionFlags
+            );
+        }
     }
     else
     {
